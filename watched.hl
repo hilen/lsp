@@ -1,0 +1,166 @@
+import std { json text }
+import regex { Pattern compile }
+
+WatchPattern {
+    base: Text
+    pattern: Pattern
+    kinds: I64
+}
+
+LspWatched {
+    registered: [Text: [WatchPattern]] = [:]
+}
+
+LspWatched {
+    register(payload: Text) -> Result {
+        packet = json_object_fields(payload)?
+        registrations = json_array_elements(packet.get("registrations").value_or("[]"))?
+        for raw in registrations {
+            entry = json_object_fields(raw)?
+            method: Text = from_json(entry.get("method").value_or("\"\""))?
+            if method != "workspace/didChangeWatchedFiles" {
+                continue
+            }
+            key: Text = from_json(entry.get("id").value_or("\"\""))?
+            options = json_object_fields(entry.get("registerOptions").value_or(`{}`))?
+            set: [WatchPattern] = []
+            for item in json_array_elements(options.get("watchers").value_or("[]"))? {
+                watch_rule(item) {
+                    Ok(rule) { set.append(rule) }
+                    Err(why) { eprint(why) }
+                }
+            }
+            registered[key] = set
+        }
+        Ok
+    }
+
+    unregister(payload: Text) -> Result {
+        packet = json_object_fields(payload)?
+        raw = packet.get("unregisterations").value_or(packet.get("unregistrations").value_or("[]"))
+        for item in json_array_elements(raw)? {
+            fields = json_object_fields(item)?
+            method: Text = from_json(fields.get("method").value_or("\"\""))?
+            if method == "workspace/didChangeWatchedFiles" {
+                id: Text = from_json(fields.get("id").value_or("\"\""))?
+                registered.remove(id)
+            }
+        }
+        Ok
+    }
+
+    wants(path: Text, flag: I64) -> Bool {
+        for rules in registered.values {
+            for rule in rules {
+                if (rule.kinds and flag) == 0 {
+                    continue
+                }
+                if not rule.base.is_empty and not path.starts_with(rule.base + "/") {
+                    continue
+                }
+                tested = if rule.base.is_empty {
+                    path.clone()
+                } else {
+                    path.part(rule.base.size + 1, path.size - 1).clone()
+                }
+                if rule.pattern.matches(tested).value_or(false) {
+                    return true
+                }
+            }
+        }
+        false
+    }
+}
+
+watch_rule(raw: Text) -> Result<WatchPattern> {
+    fields = json_object_fields(raw)?
+    value = fields.get("globPattern").value_or("null")
+    kinds: I64 = from_json(fields.get("kind").value_or("7"))?
+    folder = ""
+    glob = ""
+    if value.starts_with(`{`) {
+        relative = json_object_fields(value)?
+        base = relative.get("baseUri").value_or("\"\"")
+        uri: Text = if base.starts_with(`{`) {
+            workspace = json_object_fields(base)?
+            from_json(workspace.get("uri").value_or("\"\""))?
+        } else {
+            from_json(base)?
+        }
+        folder = lsp_file_path(uri)?
+        glob = from_json(relative.get("pattern").value_or("\"\""))?
+    } else {
+        glob = from_json(value)?
+    }
+    Ok(WatchPattern { base: folder pattern: compile(glob_expression(glob)?)? kinds: kinds })
+}
+
+glob_expression(glob: Text) -> Result<Text> {
+    chars = glob.characters
+    pattern = ""
+    group = false
+    index = 0
+    while index < chars.count {
+        ch = chars[index]
+        if ch == "*" {
+            if index + 1 < chars.count and chars[index + 1] == "*" {
+                index++
+                if index + 1 < chars.count and chars[index + 1] == "/" {
+                    pattern += "(.*/)?"
+                    index++
+                } else {
+                    pattern += ".*"
+                }
+            } else {
+                pattern += "[^/]*"
+            }
+        } else if ch == "?" {
+            pattern += "[^/]"
+        } else if ch == "\{" and not group {
+            group = true
+            pattern += "("
+        } else if ch == "}" and group {
+            group = false
+            pattern += ")"
+        } else if ch == "," and group {
+            pattern += "|"
+        } else if ch == "[" {
+            pattern += "["
+            index++
+            if index < chars.count and chars[index] == "!" {
+                pattern += "^"
+                index++
+            }
+            while index < chars.count and chars[index] != "]" {
+                pattern += chars[index]
+                index++
+            }
+            if index >= chars.count {
+                return Err("Missing ] in watch pattern: {glob}")
+            }
+            pattern += "]"
+        } else {
+            if "\\.^$+()|]".contains(ch) {
+                pattern += "\\"
+            }
+            pattern += ch
+        }
+        index++
+    }
+    if group {
+        return Err("Missing } in watch pattern: {glob}")
+    }
+    Ok("^(" + pattern + ")$")
+}
+
+test watches_distinguish_relative_globs_and_event_kinds {
+    watch = LspWatched {}
+    watch.register(`{"registrations":[{"id":"test","method":"workspace/didChangeWatchedFiles","registerOptions":{"watchers":[{"kind":2,"globPattern":{"baseUri":{"uri":"file:///root","name":"Root"},"pattern":"src/**/*.{hl,h}"}}]}}]}`)?
+    expect(watch.wants("/root/src/example.hl", 2))
+    expect(watch.wants("/root/src/a/b/example.h", 2))
+    expect(not watch.wants("/root/src/a/example.c", 2))
+    expect(not watch.wants("/other/src/example.hl", 2))
+    expect(not watch.wants("/root/src/example.hl", 4))
+    watch.unregister(`{"unregisterations":[{"id":"test","method":"workspace/didChangeWatchedFiles"}]}`)?
+    expect(not watch.wants("/root/src/example.hl", 2))
+}

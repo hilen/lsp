@@ -13,3 +13,4 @@ lsp_file_path
 lsp_workspace_edits
 lsp_apply_edits
 lsp_move_offset
+LspWatched
