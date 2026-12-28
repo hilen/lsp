@@ -1,0 +1,137 @@
+import std { json process text thread time }
+
+test lsp_framing_keeps_partial_unicode_and_consecutive_messages {
+    body = `{"jsonrpc":"2.0","method":"note","params":{"name":"🍐"}}`
+    frame = lsp_frame(body)
+    second = lsp_frame(`{"jsonrpc":"2.0","id":"server-1","method":"ask"}`)
+    pieces = LspFrames {}
+    pieces.push(frame.slice(0, 7).clone())
+    expect(pieces.next? == None)
+    pieces.push(frame.slice(8, frame.count - 2).clone())
+    expect(pieces.next? == None)
+    pieces.push([frame[frame.count - 1]])
+    pieces.push(second)
+    expect(pieces.next? == Some(body))
+    next = pieces.next? else {
+        expect(false)
+        return
+    }
+    message = lsp_message(next)?
+    expect(message.method == "ask" and message.id == Some(`"server-1"`))
+    expect(not pieces.partial)
+}
+
+test lsp_positions_uris_and_workspace_edits {
+    original = "a🍐b" + letter(13) + "\nsecond"
+    expect(lsp_position(original, 5).character == 3)
+    expect(lsp_position(original, 5, LspEncoding.Utf8).character == 5)
+    expect(lsp_position(original, 7).character == 4)
+    expect(lsp_offset(original, LspPosition { line: 0 character: 2 }) == 1)
+    expect(lsp_offset(original, LspPosition { line: 1 character: 0 }) == 8)
+    path = "/tmp/editor 🍐%.hl"
+    uri = lsp_file_uri(path)?
+    expect(uri == "file:///tmp/editor%20%F0%9F%8D%90%25.hl")
+    expect(lsp_file_path(uri)? == path)
+    incoming = #`{"documentChanges":[{"textDocument":{"uri":"file:///tmp/editor.hl","version":2},"edits":[{"range":{"start":{"line":0,"character":1},"end":{"line":0,"character":3}},"newText":"pear"},{"range":{"start":{"line":1,"character":0},"end":{"line":1,"character":0}},"newText":"one "},{"range":{"start":{"line":1,"character":0},"end":{"line":1,"character":0}},"newText":"two "}]}]}`#
+    files = lsp_workspace_edits(incoming)?
+    expect(files.count == 1 and files[0].version == Some(2))
+    expect(lsp_apply_edits(original, files[0].edits)? == "apearb" + letter(13) + "\none two second")
+    expect(lsp_move_offset(original, files[0].edits, 8)? == 16)
+    operation = lsp_workspace_edits(`{"documentChanges":[{"kind":"rename","oldUri":"file:///a","newUri":"file:///b"}]}`)
+    expect(operation.is_err)
+}
+
+lsp_test_event(client: LspClient) -> Result<LspEvent> {
+    deadline = clock + 4
+    while clock < deadline {
+        event = client.poll?
+        event {
+            Some(value) { return Ok(value) }
+            None sleep(0.005).join
+        }
+    }
+    Err("timed out waiting for a language server event")
+}
+
+LSP_TEST_PEER = #`
+export LC_ALL=C
+send() {
+    printf 'Content-Length: %s\r\n\r\n%s' "${#1}" "$1"
+}
+while IFS= read -r line; do
+    case "$line" in
+        Content-Length:*) length=${line#Content-Length: }; length=${length%?} ;;
+        *) continue ;;
+    esac
+    IFS= read -r blank || exit 2
+    body=$(dd bs=1 count="$length" 2>/dev/null)
+    case "$body" in
+        *'"method":"initialize"'*)
+            id=${body#*\"id\":}; id=${id%%,*}
+            send '{"jsonrpc":"2.0","id":'"$id"',"result":{"capabilities":{"textDocumentSync":2}}}'
+            ;;
+        *'"method":"textDocument/didOpen"'*)
+            send '{"jsonrpc":"2.0","method":"seen/open","params":'"$body"'}'
+            ;;
+        *'"method":"complete"'*)
+            request=${body#*\"id\":}; request=${request%%,*}
+            ;;
+        *'"method":"textDocument/didChange"'*)
+            send '{"jsonrpc":"2.0","method":"seen/change","params":'"$body"'}'
+            send '{"jsonrpc":"2.0","id":'"$request"',"result":[]}'
+            ;;
+        *'"method":"shutdown"'*)
+            id=${body#*\"id\":}; id=${id%%,*}
+            send '{"jsonrpc":"2.0","id":'"$id"',"result":null}'
+            ;;
+        *'"method":"exit"'*) exit 0 ;;
+    esac
+done
+`#
+
+test lsp_process_syncs_virtual_documents_and_marks_late_responses {
+    client = LspClient.start("/bin/sh", ["-c" LSP_TEST_PEER])?
+    uri = "hilen-virtual:///explicit.hl"
+    client.open(uri.clone(), "hilen", "a🍐b")?
+    client.initialize("file:///tmp", "lsp-test")?
+    lsp_test_event(client)? {
+        Ready(_) {}
+        _ expect(false)
+    }
+    lsp_test_event(client)? {
+        Notification(message) expect(message.method == "seen/open" and message.params.contains(uri))
+        _ expect(false)
+    }
+    id = client.request("complete", "null", uri)?
+    expect(client.change(uri.clone(), "a🍎b")?)
+    expect(client.version(uri) == 2)
+    lsp_test_event(client)? {
+        Notification(message) {
+            expect(message.method == "seen/change")
+            expect(message.params.contains(`"range":{"start":{"line":0,"character":1},"end":{"line":0,"character":3}}`))
+        }
+        _ expect(false)
+    }
+    lsp_test_event(client)? {
+        Response(answer method message stale) expect(answer == id and method == "complete" and message.result == Some("[]") and stale)
+        _ expect(false)
+    }
+    client.restart("/bin/sh", ["-c" LSP_TEST_PEER])?
+    lsp_test_event(client)? {
+        Ready(_) {}
+        _ expect(false)
+    }
+    lsp_test_event(client)? {
+        Notification(message) expect(message.method == "seen/open" and message.params.contains(`"version":2`))
+        _ expect(false)
+    }
+    client.shutdown?
+    lsp_test_event(client)? {
+        Response(_ method _ stale) expect(method == "shutdown" and not stale)
+        _ expect(false)
+    }
+    lsp_test_event(client)? {
+        Exited(code) expect(code == 0)
+        _ expect(false)
+    }
+}

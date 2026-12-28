@@ -1,0 +1,126 @@
+import std { json math text }
+
+LspMessage {
+    id: Text? = None
+    method: Text = ""
+    params: Text = "null"
+    result: Text? = None
+    error: Text? = None
+}
+
+lsp_message(body: Text) -> Result<LspMessage> {
+    fields = json_object_fields(body)?
+    if lsp_field(fields, "jsonrpc").value_or("") != json("2.0") {
+        return Err("expected a JSON-RPC 2.0 message")
+    }
+    id = lsp_field(fields, "id")
+    method: Text = from_json(lsp_field(fields, "method").value_or(json("")))?
+    result = lsp_field(fields, "result")
+    error = lsp_field(fields, "error")
+    if method.is_empty {
+        if id == None or (result == None) == (error == None) {
+            return Err("invalid JSON-RPC response")
+        }
+    } else if result != None or error != None {
+        return Err("invalid JSON-RPC call")
+    }
+    Ok(LspMessage { id: id method: method params: lsp_field(fields, "params").value_or("null") result: result error: error })
+}
+
+lsp_frame(body: Text) -> [U8] {
+    end = letter(13) + "\n"
+    ("Content-Length: {body.size}" + end + end + body).bytes
+}
+
+LspFrames {
+    bytes: [U8] = []
+    first: I64 = 0
+    scan: I64 = 0
+    length: I64 = -1
+}
+
+LspFrames {
+    push(chunk: [U8]) {
+        if first > 0 {
+            rest: [U8] = if first == bytes.count {
+                []
+            } else {
+                bytes.slice(first, bytes.count - 1).clone()
+            }
+            bytes = rest
+            scan = max(0, scan - first)
+            first = 0
+        }
+        for byte in chunk {
+            bytes.append(byte)
+        }
+    }
+
+    next -> Result<Text?> {
+        if length < 0 {
+            while scan + 3 < bytes.count {
+                if bytes[scan] == 13 and bytes[scan + 1] == 10 and bytes[scan + 2] == 13 and bytes[scan + 3] == 10 {
+                    if scan == first {
+                        return Err("empty LSP frame header")
+                    }
+                    header = Text.from_bytes(bytes.slice(first, scan - 1).clone())?
+                    length = frame_length(header)?
+                    first = scan + 4
+                    scan = first
+                    break
+                }
+                scan++
+                if scan - first > 8192 {
+                    return Err("LSP frame header is too large")
+                }
+            }
+        }
+        if length < 0 or length > bytes.count - first {
+            return Ok(None)
+        }
+        body = Text.from_bytes(bytes.slice(first, first + length - 1).clone())?
+        first += length
+        scan = first
+        length = -1
+        Ok(Some(body))
+    }
+
+    partial = length >= 0 or first < bytes.count
+}
+
+frame_length(header: Text) -> Result<I64> {
+    length = -1
+    for line in header.split(letter(13) + "\n") {
+        parts = line.split_once(":") else {
+            return Err("invalid LSP frame header")
+        }
+        if parts.before.trim.lowercase == "content-length" {
+            if length >= 0 {
+                return Err("duplicate LSP Content-Length")
+            }
+            value = parts.after.trim
+            if value.is_empty {
+                return Err("missing LSP Content-Length")
+            }
+            for byte in value.bytes {
+                if byte < '0' or byte > '9' {
+                    return Err("invalid LSP Content-Length")
+                }
+            }
+            length = value.number<I64>() else {
+                return Err("invalid LSP Content-Length")
+            }
+        }
+    }
+    if length <= 0 or length > 64 * 1024 * 1024 {
+        return Err("invalid LSP Content-Length")
+    }
+    Ok(length)
+}
+
+lsp_field(fields: [Text: Text], key: Text) -> Text? {
+    if fields.contains(key) {
+        return Some(fields[key].clone())
+    }
+    None
+}

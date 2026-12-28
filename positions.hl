@@ -1,0 +1,159 @@
+import std { json math text }
+
+LspEncoding {
+    Utf8
+    Utf16
+}
+
+LspPosition {
+    line: I64
+    character: I64
+}
+
+LspRange {
+    start: LspPosition
+    end: LspPosition
+}
+
+lsp_line_starts(text: Text) -> [I64] {
+    starts = [0]
+    for i = 0..text.size {
+        if text.byte(i) == '\n' {
+            starts.append(i + 1)
+        }
+    }
+    starts
+}
+
+lsp_char_start(text: Text, at: I64) -> I64 {
+    byte = min(max(0, at), text.size)
+    while byte > 0 and byte < text.size and (text.byte(byte) and 192) == 128 {
+        byte = byte - 1
+    }
+    byte
+}
+
+lsp_position(text: Text, offset: I64, encoding: LspEncoding = LspEncoding.Utf16) -> LspPosition {
+    stop = lsp_char_start(text, offset)
+    line = 0
+    start = 0
+    for i = 0..stop {
+        if text.byte(i) == '\n' {
+            line++
+            start = i + 1
+        }
+    }
+    if stop > start and text.byte(stop - 1) == 13 and stop < text.size and text.byte(stop) == '\n' {
+        stop = stop - 1
+    }
+    units = stop - start
+    if encoding == LspEncoding.Utf16 and units > 0 {
+        units = text.part(start, stop - 1).utf16_length
+    }
+    LspPosition { line: line character: units }
+}
+
+lsp_offset(text: Text, pos: LspPosition, encoding: LspEncoding = LspEncoding.Utf16) -> I64 {
+    lsp_offset_at(text, lsp_line_starts(text), pos, encoding)
+}
+
+lsp_offset_at(text: Text, starts: [I64], pos: LspPosition, encoding: LspEncoding) -> I64 {
+    if pos.line < 0 {
+        return 0
+    }
+    if pos.line >= starts.count {
+        return text.size
+    }
+    start = starts[pos.line]
+    end = text.size
+    if pos.line + 1 < starts.count {
+        end = starts[pos.line + 1] - 1
+        if end > start and text.byte(end - 1) == 13 {
+            end = end - 1
+        }
+    }
+    if encoding == LspEncoding.Utf8 {
+        return lsp_char_start(text, start + min(max(0, pos.character), end - start))
+    }
+    at = start
+    units = 0
+    while at < end and units < pos.character {
+        byte = text.byte(at)
+        if byte >= 240 {
+            if units + 2 > pos.character {
+                return at
+            }
+            units += 2
+            at += 4
+        } else {
+            units++
+            if byte >= 224 {
+                at += 3
+            } else if byte >= 192 {
+                at += 2
+            } else {
+                at++
+            }
+        }
+    }
+    at
+}
+
+lsp_file_uri(path: Text) -> Result<Text> {
+    if not path.starts_with("/") or path.contains(letter(0)) {
+        return Err("a file URI requires an absolute path")
+    }
+    hex = "0123456789ABCDEF"
+    uri = "file://"
+    for byte in path.bytes {
+        if 'A' <= byte <= 'Z' or 'a' <= byte <= 'z' or '0' <= byte <= '9' or byte == '/' or byte == '-' or byte == '.' or byte == '_' or byte == 126 {
+            uri += letter(I64(byte))
+        } else {
+            hi = I64(byte / 16)
+            lo = I64(byte % 16)
+            uri += "%" + hex.part(hi, hi) + hex.part(lo, lo)
+        }
+    }
+    Ok(uri)
+}
+
+uri_digit(byte: U8) -> Result<U8> {
+    if '0' <= byte <= '9' {
+        return Ok(byte - '0')
+    }
+    if 'a' <= byte <= 'f' {
+        return Ok(byte - 'a' + 10)
+    }
+    if 'A' <= byte <= 'F' {
+        return Ok(byte - 'A' + 10)
+    }
+    Err("invalid file URI escape")
+}
+
+lsp_file_path(uri: Text) -> Result<Text> {
+    if not uri.starts_with("file:///") and not uri.starts_with("file://localhost/") or uri.contains("#") or uri.contains("?") {
+        return Err("expected a local file URI")
+    }
+    at = if uri.starts_with("file:///") {
+        7
+    } else {
+        16
+    }
+    path: [U8] = []
+    while at < uri.size {
+        byte = uri.byte(at)
+        at++
+        if byte == '%' {
+            if at + 1 >= uri.size {
+                return Err("incomplete file URI escape")
+            }
+            byte = uri_digit(uri.byte(at))? * 16 + uri_digit(uri.byte(at + 1))?
+            at += 2
+        }
+        if byte == 0 {
+            return Err("zero byte in file URI")
+        }
+        path.append(byte)
+    }
+    Text.from_bytes(path)
+}

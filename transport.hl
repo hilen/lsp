@@ -1,0 +1,121 @@
+import std { process thread }
+
+LspIncoming {
+    Message(LspMessage)
+    Failed(Text)
+    Exited(I32)
+}
+
+LspReader {
+    child: Child
+    incoming: Channel<LspIncoming>
+    outgoing: Channel<Text>
+}
+
+LspWriter {
+    child: Child
+    incoming: Channel<LspIncoming>
+    outgoing: Channel<Text>
+}
+
+LspTransport {
+    child: Child
+    incoming: Channel<LspIncoming>
+    outgoing: Channel<Text>
+    reader: Thread<Bool>
+    writer: Thread<Bool>
+}
+
+read_lsp_messages(state: LspReader) -> Result {
+    frames = LspFrames {}
+    while true {
+        chunk = state.child.stdout.join?
+        if chunk.is_empty {
+            if frames.partial {
+                return Err("server closed stdout inside an LSP frame")
+            }
+            return Ok
+        }
+        frames.push(chunk)
+        while true {
+            body = frames.next? else {
+                break
+            }
+            message = lsp_message(body)?
+            if not state.incoming.send(LspIncoming.Message(message)) {
+                return Ok
+            }
+        }
+    }
+    Ok
+}
+
+read_lsp(state: LspReader) -> Bool {
+    read_lsp_messages(state) {
+        Ok {}
+        Err(why) {
+            _ = state.incoming.send(LspIncoming.Failed(why))
+            state.child.kill() {
+                Ok {}
+                Err(error) { _ = state.incoming.send(LspIncoming.Failed(error)) }
+            }
+        }
+    }
+    state.outgoing.close()
+    state.child.wait.join {
+        Ok(code) { _ = state.incoming.send(LspIncoming.Exited(code)) }
+        Err(why) { _ = state.incoming.send(LspIncoming.Failed(why)) }
+    }
+    state.incoming.close()
+    true
+}
+
+write_lsp(state: LspWriter) -> Bool {
+    while true {
+        body = state.outgoing.receive.join else {
+            break
+        }
+        state.child.write(lsp_frame(body)).join {
+            Ok {}
+            Err(why) {
+                _ = state.incoming.send(LspIncoming.Failed(why))
+                break
+            }
+        }
+    }
+    state.child.close_input()
+    true
+}
+
+LspTransport {
+    static start(program: Text, arguments: [Text], options: ProcessOptions) -> Result<LspTransport> {
+        if options.input != "pipe" or options.output != "pipe" or options.errors == "pipe" or options.detached {
+            return Err("LSP requires stdin and stdout pipes and redirected stderr")
+        }
+        child = Child.launch(program, arguments, options)?
+        incoming: Channel<LspIncoming> = Channel.new
+        outgoing: Channel<Text> = Channel.new
+        writer = Thread.spawn(LspWriter { child: child.clone() incoming: incoming.clone() outgoing: outgoing.clone() }, write_lsp)
+        reader = Thread.spawn(LspReader { child: child.clone() incoming: incoming.clone() outgoing: outgoing.clone() }, read_lsp)
+        Ok(LspTransport { child: child incoming: incoming outgoing: outgoing reader: reader writer: writer })
+    }
+
+    send(message: Text) -> Result {
+        if not outgoing.send(message) {
+            return Err("language server connection is closed")
+        }
+        Ok
+    }
+
+    stop -> Result {
+        outgoing.close()
+        child.kill()
+    }
+
+    drop {
+        stop {
+            Ok {}
+            Err(why) { _ = incoming.send(LspIncoming.Failed(why)) }
+        }
+    }
+}

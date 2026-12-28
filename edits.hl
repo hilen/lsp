@@ -1,0 +1,127 @@
+import std { json math text }
+
+LspTextEdit {
+    range: LspRange
+    new_text: Text [rename: "newText"]
+}
+
+LspFileEdits {
+    path: Text
+    version: I64? = None
+    edits: [LspTextEdit] = []
+}
+
+LspDocumentEdit {
+    uri: Text
+    version: I64? = None
+}
+
+LspEditGroup {
+    text_document: LspDocumentEdit [rename: "textDocument"]
+    edits: [LspTextEdit]
+}
+
+lsp_workspace_edits(source: Text) -> Result<[LspFileEdits]> {
+    fields = json_object_fields(source)?
+    documents = lsp_field(fields, "documentChanges").value_or("null")
+    files: [LspFileEdits] = []
+    by_path: [Text: I64] = [:]
+    if documents != "null" {
+        for item in json_array_elements(documents)? {
+            keys = json_object_fields(item)?
+            if keys.contains("kind") {
+                return Err("workspace edit contains a file operation")
+            }
+            group: LspEditGroup = from_json(item)?
+            path = lsp_file_path(group.text_document.uri)?
+            if not by_path.contains(path) {
+                by_path[path.clone()] = files.count
+                files.append(LspFileEdits { path: path.clone() version: group.text_document.version })
+            }
+            index = by_path[path]
+            if files[index].version != group.text_document.version {
+                return Err("conflicting versions in workspace edit: {path}")
+            }
+            for edit in group.edits {
+                files[index].edits.append(edit.clone())
+            }
+        }
+        return Ok(files)
+    }
+    source_changes = lsp_field(fields, "changes").value_or("null")
+    if source_changes != "null" {
+        changes: [Text: [LspTextEdit]] = from_json(source_changes)?
+        for uri in changes.keys.sorted {
+            path = lsp_file_path(uri)?
+            if not by_path.contains(path) {
+                by_path[path.clone()] = files.count
+                files.append(LspFileEdits { path: path.clone() })
+            }
+            index = by_path[path]
+            for edit in changes[uri] {
+                files[index].edits.append(edit.clone())
+            }
+        }
+        return Ok(files.sorted_by { a.path < b.path })
+    }
+    Ok(files)
+}
+
+LspEditSpan {
+    start: I64
+    end: I64
+    index: I64
+}
+
+lsp_edit_spans(text: Text, edits: [LspTextEdit], encoding: LspEncoding) -> Result<[LspEditSpan]> {
+    lines = lsp_line_starts(text)
+    found: [LspEditSpan] = []
+    for i = 0..edits.count {
+        range = edits[i].range
+        start = lsp_offset_at(text, lines, range.start, encoding)
+        end = lsp_offset_at(text, lines, range.end, encoding)
+        if end < start or range.start.line < 0 or range.start.character < 0 or range.end.line < 0 or range.end.character < 0 {
+            return Err("invalid LSP text edit range")
+        }
+        found.append(LspEditSpan { start: start end: end index: i })
+    }
+    sorted = found.sorted_by { a.start < b.start or a.start == b.start and a.index < b.index }
+    last = 0
+    for span in sorted {
+        if span.start < last {
+            return Err("overlapping LSP text edits")
+        }
+        last = span.end
+    }
+    Ok(sorted)
+}
+
+lsp_apply_edits(text: Text, edits: [LspTextEdit], encoding: LspEncoding = LspEncoding.Utf16) -> Result<Text> {
+    result = ""
+    at = 0
+    for span in lsp_edit_spans(text, edits, encoding)? {
+        if span.start > at {
+            result += text.part(at, span.start - 1)
+        }
+        result += edits[span.index].new_text
+        at = span.end
+    }
+    if at < text.size {
+        result += text.part(at, text.size - 1)
+    }
+    Ok(result)
+}
+
+lsp_move_offset(text: Text, edits: [LspTextEdit], offset: I64, encoding: LspEncoding = LspEncoding.Utf16) -> Result<I64> {
+    at = lsp_char_start(text, offset)
+    delta = 0
+    for span in lsp_edit_spans(text, edits, encoding)? {
+        replacement = edits[span.index].new_text
+        if span.end <= at {
+            delta += replacement.size - (span.end - span.start)
+        } else if span.start < at {
+            return Ok(span.start + delta + lsp_char_start(replacement, at - span.start))
+        }
+    }
+    Ok(at + delta)
+}

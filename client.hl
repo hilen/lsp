@@ -1,0 +1,326 @@
+import std { json math process text thread }
+
+LspEvent {
+    Ready(Text)
+    Response(I64 Text LspMessage Bool)
+    Notification(LspMessage)
+    Request(LspMessage)
+    Exited(I32)
+}
+
+LspPending {
+    method: Text
+    uri: Text
+    version: I64
+    epoch: I64
+}
+
+LspDocument {
+    uri: Text
+    language: Text
+    text: Text
+    epoch: I64
+    version: I64 = 1
+}
+
+LspClient {
+    transport: LspTransport
+    documents: [Text: LspDocument] = [:]
+    pending: [I64: LspPending] = [:]
+    next_id: I64 = 0
+    epoch: I64 = 0
+    initialize_id: I64 = 0
+    initialize_params: Text = ""
+    shutdown_id: I64 = 0
+    ready: Bool = false
+    encoding: LspEncoding = LspEncoding.Utf16
+    sync_kind: I64 = 0
+    open_close: Bool = false
+    save: Bool = false
+    save_text: Bool = false
+}
+
+LspClient {
+    static start(program: Text, arguments: [Text] = [], options: ProcessOptions = ProcessOptions { errors: "inherit" }) -> Result<LspClient> {
+        transport = LspTransport.start(program, arguments, options)?
+        Ok(LspClient { transport: transport })
+    }
+
+    pid = transport.child.pid
+
+    request(method: Text, params: Text = "null", uri: Text = "") -> Result<I64> {
+        if method.is_empty {
+            return Err("empty LSP request method")
+        }
+        pending_call = LspPending { method: method.clone() uri: uri.clone() version: -1 epoch: -1 }
+        if not uri.is_empty {
+            if not documents.contains(uri) {
+                return Err("LSP document is not open: {uri}")
+            }
+            pending_call.version = documents[uri].version
+            pending_call.epoch = documents[uri].epoch
+        }
+        id = next_id + 1
+        transport.send(`{"jsonrpc":"2.0","id":` + "{id}" + `,"method":` + json(method) + `,"params":` + params + "}")?
+        next_id = id
+        pending[id] = pending_call
+        Ok(id)
+    }
+
+    notify(method: Text, params: Text = "null") -> Result {
+        transport.send(`{"jsonrpc":"2.0","method":` + json(method) + `,"params":` + params + "}")
+    }
+
+    answer(id: Text, value: Text = "null") -> Result {
+        transport.send(`{"jsonrpc":"2.0","id":` + id + `,"result":` + value + "}")
+    }
+
+    reject_request(id: Text, code: I64, message: Text) -> Result {
+        transport.send(`{"jsonrpc":"2.0","id":` + id + `,"error":{"code":` + "{code}" + `,"message":` + json(message) + "}}")
+    }
+
+    cancel(id: I64) -> Result {
+        if pending.contains(id) and id != initialize_id and id != shutdown_id {
+            notify("$/cancelRequest", json(LspCancel { id: id }))?
+            pending.remove(id)
+        }
+        Ok
+    }
+
+    initialize(root_uri: Text, client_name: Text, capabilities: Text = `{"general":{"positionEncodings":["utf-8","utf-16"]}}`, options: Text = "null") -> Result {
+        roots = "null"
+        root = "null"
+        if not root_uri.is_empty {
+            root = json(root_uri)
+            roots = `[{"uri":` + root + `,"name":` + root + "}]"
+        }
+        params = `{"processId":null,"rootUri":` + root + `,"workspaceFolders":` + roots + `,"clientInfo":{"name":` + json(client_name) + `},"capabilities":` + capabilities + `,"initializationOptions":` + options + "}"
+        begin(params)
+    }
+
+    begin(params: Text) -> Result {
+        if initialize_id != 0 or ready {
+            return Err("language server already initialized")
+        }
+        initialize_id = request("initialize", params)?
+        initialize_params = params.clone()
+        Ok
+    }
+
+    initialized(result: Text) -> Result {
+        fields = json_object_fields(result)?
+        caps = json_object_fields(lsp_field(fields, "capabilities").value_or(`{}`))?
+        kind: Text = from_json(lsp_field(caps, "positionEncoding").value_or(json("utf-16")))?
+        if kind == "utf-8" {
+            encoding = LspEncoding.Utf8
+        } else if kind == "utf-16" {
+            encoding = LspEncoding.Utf16
+        } else {
+            return Err("unsupported language server position encoding: {kind}")
+        }
+        sync = lsp_field(caps, "textDocumentSync").value_or("0")
+        if sync.starts_with(`{`) {
+            config = json_object_fields(sync)?
+            sync_kind = from_json(lsp_field(config, "change").value_or("0"))?
+            open_close = from_json(lsp_field(config, "openClose").value_or("false"))?
+            on_save = lsp_field(config, "save").value_or("false")
+            save_text = false
+            save = on_save != "false" and on_save != "null"
+            if on_save.starts_with(`{`) {
+                preferences = json_object_fields(on_save)?
+                save_text = from_json(lsp_field(preferences, "includeText").value_or("false"))?
+            }
+        } else {
+            sync_kind = from_json(sync)?
+            open_close = sync_kind != 0
+            save = open_close
+            save_text = false
+        }
+        if sync_kind < 0 or sync_kind > 2 {
+            return Err("unsupported language server document sync kind: {sync_kind}")
+        }
+        notify("initialized", `{}`)?
+        if open_close {
+            for uri in documents.keys {
+                send_open(documents[uri])?
+            }
+        }
+        ready = true
+        Ok
+    }
+
+    restart(program: Text, arguments: [Text] = [], options: ProcessOptions = ProcessOptions { errors: "inherit" }) -> Result {
+        replacement = LspTransport.start(program, arguments, options)?
+        transport = replacement
+        pending = [:]
+        ready = false
+        encoding = LspEncoding.Utf16
+        initialize_id = 0
+        shutdown_id = 0
+        if not initialize_params.is_empty {
+            params = initialize_params.clone()
+            begin(params)?
+        }
+        Ok
+    }
+
+    shutdown -> Result {
+        if shutdown_id == 0 {
+            shutdown_id = request("shutdown")?
+        }
+        Ok
+    }
+
+    stop -> Result {
+        pending = [:]
+        ready = false
+        transport.stop
+    }
+
+    poll -> Result<LspEvent?> {
+        while true {
+            item = transport.incoming.try_receive else {
+                return Ok(None)
+            }
+            item {
+                Failed(why) { return Err(why) }
+                Exited(code) {
+                    pending = [:]
+                    ready = false
+                    return Ok(Some(LspEvent.Exited(code)))
+                }
+                Message(message) {
+                    if not message.method.is_empty {
+                        if message.id != None {
+                            return Ok(Some(LspEvent.Request(message)))
+                        }
+                        return Ok(Some(LspEvent.Notification(message)))
+                    }
+                    id = message.id.value_or("").number<I64>() else {
+                        continue
+                    }
+                    if not pending.contains(id) {
+                        continue
+                    }
+                    asked = pending[id].clone()
+                    pending.remove(id)
+                    if id == initialize_id {
+                        initialize_id = 0
+                        result = message.result else {
+                            return Err("language server initialize failed: {message.error.value_or("")}")
+                        }
+                        initialized(result)?
+                        return Ok(Some(LspEvent.Ready(result)))
+                    }
+                    if id == shutdown_id {
+                        notify("exit")?
+                        transport.outgoing.close()
+                        ready = false
+                    }
+                    stale = asked.version >= 0 and (not documents.contains(asked.uri) or documents[asked.uri].version != asked.version or documents[asked.uri].epoch != asked.epoch)
+                    return Ok(Some(LspEvent.Response(id asked.method message stale)))
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    version(uri: Text) -> I64 {
+        if not documents.contains(uri) {
+            return -1
+        }
+        documents[uri].version
+    }
+
+    send_open(doc: LspDocument) -> Result {
+        data = `{"textDocument":{"uri":` + json(doc.uri) + `,"languageId":` + json(doc.language) + `,"version":` + "{doc.version}" + `,"text":` + json(doc.text) + "}}"
+        notify("textDocument/didOpen", data)
+    }
+
+    open(uri: Text, language: Text, text: Text) -> Result {
+        if uri.is_empty or documents.contains(uri) {
+            return Err("invalid or already open LSP document: {uri}")
+        }
+        epoch++
+        doc = LspDocument { uri: uri.clone() language: language text: text epoch: epoch }
+        if ready and open_close {
+            send_open(doc)?
+        }
+        documents[uri] = doc
+        Ok
+    }
+
+    change(uri: Text, text: Text) -> Result<Bool> {
+        if not documents.contains(uri) {
+            return Err("LSP document is not open: {uri}")
+        }
+        doc = documents[uri].clone()
+        if doc.text == text {
+            return Ok(false)
+        }
+        doc.version++
+        if ready and sync_kind != 0 {
+            change = if sync_kind == 2 {
+                incremental_change(doc.text, text, encoding)
+            } else {
+                `{"text":` + json(text) + "}"
+            }
+            data = `{"textDocument":{"uri":` + json(uri) + `,"version":` + "{doc.version}" + `},"contentChanges":[` + change + "]}"
+            notify("textDocument/didChange", data)?
+        }
+        doc.text = text
+        documents[uri] = doc
+        Ok(true)
+    }
+
+    saved(uri: Text) -> Result {
+        if ready and save and documents.contains(uri) {
+            data = `{"textDocument":{"uri":` + json(uri) + "}"
+            if save_text {
+                data += `,"text":` + json(documents[uri].text)
+            }
+            notify("textDocument/didSave", data + "}")?
+        }
+        Ok
+    }
+
+    close(uri: Text) -> Result {
+        if documents.contains(uri) {
+            if ready and open_close {
+                notify("textDocument/didClose", `{"textDocument":{"uri":` + json(uri) + "}}")?
+            }
+            documents.remove(uri)
+        }
+        Ok
+    }
+}
+
+LspCancel { id: I64 }
+
+incremental_change(before: Text, after: Text, encoding: LspEncoding) -> Text {
+    start = 0
+    while start < min(before.size, after.size) and before.byte(start) == after.byte(start) {
+        start++
+    }
+    start = lsp_char_start(before, start)
+    if start > 0 and before.byte(start - 1) == 13 {
+        start = start - 1
+    }
+    old_end = before.size
+    new_end = after.size
+    while old_end > start and new_end > start and before.byte(old_end - 1) == after.byte(new_end - 1) {
+        old_end = old_end - 1
+        new_end = new_end - 1
+    }
+    while old_end < before.size and ((before.byte(old_end) and 192) == 128 or before.byte(old_end) == '\n' and old_end > 0 and before.byte(old_end - 1) == 13) {
+        old_end++
+        new_end++
+    }
+    place = LspRange { start: lsp_position(before, start, encoding) end: lsp_position(before, old_end, encoding) }
+    replacement = if new_end == start {
+        ""
+    } else {
+        after.part(start, new_end - 1).clone()
+    }
+    `{"range":` + json(place) + `,"text":` + json(replacement) + "}"
+}
