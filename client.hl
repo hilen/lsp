@@ -21,6 +21,7 @@ LspDocument {
     text: Text
     epoch: I64
     version: I64 = 1
+    deferred: Bool = false
 }
 
 LspClient {
@@ -57,6 +58,7 @@ LspClient {
             if not documents.contains(uri) {
                 return Err("LSP document is not open: {uri}")
             }
+            sync_document(uri.clone())?
             pending_call.version = documents[uri].version
             pending_call.epoch = documents[uri].epoch
         }
@@ -142,7 +144,9 @@ LspClient {
         notify("initialized", `{}`)?
         if open_close {
             for uri in documents.keys {
-                send_open(documents[uri])?
+                if not documents[uri].deferred {
+                    send_open(documents[uri])?
+                }
             }
         }
         ready = true
@@ -237,16 +241,27 @@ LspClient {
         notify("textDocument/didOpen", data)
     }
 
-    open(uri: Text, language: Text, text: Text) -> Result {
+    open(uri: Text, language: Text, text: Text, deferred: Bool = false) -> Result {
         if uri.is_empty or documents.contains(uri) {
             return Err("invalid or already open LSP document: {uri}")
         }
         epoch++
-        doc = LspDocument { uri: uri.clone() language: language text: text epoch: epoch }
-        if ready and open_close {
+        doc = LspDocument { uri: uri.clone() language: language text: text epoch: epoch deferred: deferred }
+        if ready and open_close and not deferred {
             send_open(doc)?
         }
         documents[uri] = doc
+        Ok
+    }
+
+    sync_document(uri: Text) -> Result {
+        if not ready or not documents.contains(uri) or not documents[uri].deferred {
+            return Ok
+        }
+        if open_close {
+            send_open(documents[uri])?
+        }
+        documents[uri].deferred = false
         Ok
     }
 
@@ -258,6 +273,8 @@ LspClient {
         if doc.text == text {
             return Ok(false)
         }
+        sync_document(uri.clone())?
+        doc.deferred = documents[uri].deferred
         doc.version++
         if ready and sync_kind != 0 {
             change = if sync_kind == 2 {
@@ -274,7 +291,7 @@ LspClient {
     }
 
     saved(uri: Text) -> Result {
-        if ready and save and documents.contains(uri) {
+        if ready and save and documents.contains(uri) and not documents[uri].deferred {
             data = `{"textDocument":{"uri":` + json(uri) + "}"
             if save_text {
                 data += `,"text":` + json(documents[uri].text)
@@ -286,7 +303,7 @@ LspClient {
 
     close(uri: Text) -> Result {
         if documents.contains(uri) {
-            if ready and open_close {
+            if ready and open_close and not documents[uri].deferred {
                 notify("textDocument/didClose", `{"textDocument":{"uri":` + json(uri) + "}}")?
             }
             documents.remove(uri)

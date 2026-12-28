@@ -1,0 +1,139 @@
+import std { json text }
+
+LspSemanticKind {
+    Comment
+    String
+    Number
+    Keyword
+    ControlKeyword
+    Function
+    Macro
+    Type
+    Field
+    Parameter
+    Attribute
+    Plain
+}
+
+LspSemanticProvider { legend: LspSemanticLegend }
+
+LspSemanticLegend {
+    token_types: [Text] [rename: "tokenTypes"]
+    token_modifiers: [Text] = [] [rename: "tokenModifiers"]
+}
+
+LspSemanticData { data: [I64] }
+
+LspSemanticToken {
+    line: I64
+    start: I64
+    end: I64
+    kind: LspSemanticKind
+}
+
+LSP_SEMANTIC_CAPABILITIES = `{"requests":{"full":true},"tokenTypes":["comment","keyword","string","number","function","method","macro","struct","enum","interface","type","typeParameter","enumMember","property","parameter","variable","namespace","decorator"],"tokenModifiers":["declaration","definition","controlFlow","attribute"],"formats":["relative"],"overlappingTokenSupport":false,"multilineTokenSupport":false,"augmentsSyntaxTokens":true}`
+
+LspSemanticLegend {
+    modifier(name: Text) {
+        bit: I64 = 1
+        for i = 0..token_modifiers.count {
+            if i >= 31 {
+                break
+            }
+            if token_modifiers[i] == name {
+                return bit
+            }
+            bit *= 2
+        }
+        0
+    }
+}
+
+lsp_semantic_kind(name: Text, control: Bool, attribute: Bool) -> LspSemanticKind? {
+    if name == "comment" {
+        return Some(Comment)
+    }
+    if ["string" "character"].contains(name) {
+        return Some(String)
+    }
+    if ["number" "boolean" "enumMember" "const" "constParameter" "static"].contains(name) {
+        return Some(Number)
+    }
+    if control and ["keyword" "selfKeyword"].contains(name) {
+        return Some(ControlKeyword)
+    }
+    if attribute or ["attribute" "attributeBracket" "builtinAttribute" "derive" "deriveHelper" "decorator" "toolModule"].contains(name) {
+        return Some(Attribute)
+    }
+    if ["keyword" "selfKeyword"].contains(name) {
+        return Some(Keyword)
+    }
+    if ["function" "method"].contains(name) {
+        return Some(Function)
+    }
+    if ["macro" "macroBang" "procMacro"].contains(name) {
+        return Some(Macro)
+    }
+    if ["struct" "class" "enum" "union" "interface" "typeAlias" "type" "builtinType" "typeParameter" "selfTypeKeyword"].contains(name) {
+        return Some(Type)
+    }
+    if ["field" "property"].contains(name) {
+        return Some(Field)
+    }
+    if name == "parameter" {
+        return Some(Parameter)
+    }
+    if ["variable" "namespace"].contains(name) {
+        return Some(Plain)
+    }
+    None
+}
+
+lsp_semantic_tokens(provider: Text, body: Text, lines: [Text], encoding: LspEncoding) -> Result<[LspSemanticToken]> {
+    if body == "null" {
+        return Ok([])
+    }
+    legend = from_json<LspSemanticProvider>(provider)?.legend
+    data = from_json<LspSemanticData>(body)?.data
+    if data.count % 5 != 0 {
+        return Err("invalid LSP semantic token data length")
+    }
+    control = legend.modifier("controlFlow")
+    attribute = legend.modifier("attribute")
+    tokens: [LspSemanticToken] = []
+    line = 0
+    column = 0
+    for token in 0..data.count / 5 {
+        i = token * 5
+        delta = data[i]
+        offset = data[i + 1]
+        size = data[i + 2]
+        index = data[i + 3]
+        flags = data[i + 4]
+        if delta < 0 or offset < 0 or size < 0 or delta > 2147483647 or offset > 2147483647 or size > 2147483647 {
+            return Err("invalid LSP semantic token position")
+        }
+        line += delta
+        if line >= lines.count {
+            break
+        }
+        if delta == 0 {
+            column += offset
+        } else {
+            column = offset
+        }
+        if index < 0 or index >= legend.token_types.count {
+            continue
+        }
+        kind = lsp_semantic_kind(legend.token_types[index], (flags and control) != 0, (flags and attribute) != 0) else {
+            continue
+        }
+        text = lines[line]
+        start = lsp_offset_at(text, [0], LspPosition { line: 0 character: column }, encoding)
+        end = lsp_offset_at(text, [0], LspPosition { line: 0 character: column + size }, encoding)
+        if end > start {
+            tokens.append(LspSemanticToken { line: line start: start end: end kind: kind })
+        }
+    }
+    Ok(tokens)
+}

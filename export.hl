@@ -14,3 +14,7 @@ lsp_workspace_edits
 lsp_apply_edits
 lsp_move_offset
 LspWatched
+LspSemanticKind
+LspSemanticToken
+LSP_SEMANTIC_CAPABILITIES
+lsp_semantic_tokens
