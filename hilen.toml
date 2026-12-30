@@ -2,4 +2,4 @@
 name = "lsp"
 
 [dependencies]
-regex = { path = "../../hilen/libraries/regex" }
+regex = { path = "../regex" }

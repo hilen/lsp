@@ -22,3 +22,7 @@ edits to a supplied buffer. The caller decides when to write the result.
 `LspWatched` tracks file watch registrations from the server. Pass file
 events to `wants` to match their path and event kind against the registered
 patterns before sending a notification.
+
+## Source builds
+
+Keep [regex](https://github.com/hilen/regex) and [tooling](https://github.com/hilen/tooling) beside this checkout. Run `make regex` in the regex folder before building from source.
