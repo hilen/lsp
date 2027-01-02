@@ -1,5 +1,6 @@
 [package]
+version = "0.1.0"
 name = "lsp"
 
 [dependencies]
-regex = { path = "../regex" }
+regex = "0.1.5"
